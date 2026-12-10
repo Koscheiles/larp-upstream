@@ -224,6 +224,8 @@ jobs:
             const issueNotice = await check('Generate issue security notice', sample, 'NONE', removed, 'issue_comment', 'untrusted-user');
             assert.equal(issueNotice.createdBodies.length, 1, 'Expected one generated issue notice');
             assert.ok(issueNotice.createdBodies[0].startsWith('<!-- larp-anti-malware-notice -->'), 'Issue notice marker missing');
+            await check('Marked bot notice is exempt even if it matches', '<!-- larp-anti-malware-notice -->\n' + sample,
+              'NONE', [], 'issue_comment', 'github-actions[bot]');
             await check('Generated issue notice text is safe without exemption', issueNotice.createdBodies[0], 'NONE', [], 'issue_comment', 'ordinary-user');
             await check('Generated issue notice does not recurse', issueNotice.createdBodies[0], 'NONE', [], 'issue_comment', 'github-actions[bot]');
 
