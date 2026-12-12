@@ -225,6 +225,10 @@ fn make() -> Option<ID3D12Heap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Weak, mpsc};
+    use std::thread;
+    use std::time::Duration;
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
@@ -371,7 +375,10 @@ mod tests {
     #[test]
     fn failed_creation_can_still_use_a_concurrent_placement() {
         let c = counts();
-        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let slabs = Mutex::new(Slabs {
+            counts: c,
+            now: None,
+        });
         let second = place_in(&slabs, ALIGN, || {
             let first = place_in(&slabs, ALIGN, || Some(7)).expect("other heap");
             assert_eq!((first.0, first.1), (7, 0));
@@ -405,5 +412,129 @@ mod tests {
         assert_eq!((loser_placed.0, loser_placed.1), (100, ALIGN));
         assert_eq!(c.live.load(Relaxed), 2 * ALIGN);
         assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    #[derive(Clone)]
+    struct DropProbe {
+        slabs: Weak<Mutex<Slabs<DropProbe>>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if let Some(slabs) = self.slabs.upgrade() {
+                assert!(
+                    slabs.try_lock().is_ok(),
+                    "a retired heap must be dropped after releasing the SLABS mutex"
+                );
+            }
+            self.drops.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[test]
+    fn retired_heap_is_dropped_after_slabs_mutex_is_released() {
+        let c = counts();
+        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
+            counts: c,
+            now: None,
+        }));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let first = place_in(&slabs, LARGEST, || {
+            Some(DropProbe {
+                slabs: Arc::downgrade(&slabs),
+                drops: Arc::clone(&drops),
+            })
+        })
+        .unwrap();
+        drop(first);
+        for _ in 1..16 {
+            let placed = place_in(&slabs, LARGEST, || unreachable!()).unwrap();
+            drop(placed);
+        }
+
+        let before = drops.load(Relaxed);
+        let next = place_in(&slabs, LARGEST, || {
+            Some(DropProbe {
+                slabs: Arc::downgrade(&slabs),
+                drops: Arc::clone(&drops),
+            })
+        })
+        .unwrap();
+        assert_eq!(drops.load(Relaxed), before + 1);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        drop(next);
+        let old = slabs.lock().unwrap().now.take();
+        drop(old);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn concurrent_misses_run_factories_without_slabs_mutex() {
+        const THREADS: usize = 5;
+        let c = counts();
+        let slabs = Arc::new(Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        }));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        let mut handles = Vec::with_capacity(THREADS);
+
+        for id in 0..THREADS {
+            let slabs = Arc::clone(&slabs);
+            let gate = Arc::clone(&gate);
+            let tx = tx.clone();
+            handles.push(thread::spawn(move || {
+                place_in(&slabs, ALIGN, || {
+                    tx.send(()).expect("receiver is alive");
+                    let (lock, cv) = &*gate;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                    Some(id as u32 + 1)
+                })
+                .unwrap()
+            }));
+        }
+        drop(tx);
+
+        // A timeout prevents a regression from hanging the test: if make() is
+        // called under SLABS, only one worker reaches this gate.
+        let mut started = 0;
+        for _ in 0..THREADS {
+            if rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+                started += 1;
+            } else {
+                break;
+            }
+        }
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            started, THREADS,
+            "all factory closures must run while the SLABS mutex is unlocked"
+        );
+        let winner = results[0].0;
+        assert!(results.iter().all(|(heap, _, _)| *heap == winner));
+        let mut offsets: Vec<_> = results.iter().map(|(_, offset, _)| *offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(offsets.len(), THREADS);
+        assert_eq!(c.live.load(Relaxed), THREADS as u64 * ALIGN);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        drop(results);
+        let old = slabs.lock().unwrap().now.take();
+        drop(old);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
     }
 }
