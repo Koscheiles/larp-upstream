@@ -10,13 +10,13 @@
 //!
 //! Each clamp of a recording writes a place of the list's scratch buffer
 //! of its own (`HostList::indirect_slot`), which stays in the common state
-//! as the host copies do: a targeted buffer barrier on the source argument
-//! buffer orders any prior write before the clamp's compute read
-//! (`crate::barriers::clamp_before`), and one global barrier after the clamp
-//! orders its write before the fetch (`crate::barriers::Wait::ClampAfter`).
-//! The budget's words are touched by atomics only (in the source below),
-//! between clamps unordered. The executions that read the scratch record no
-//! barrier of their own.
+//! as the host copies do: what orders the record's write before the
+//! clamp's read is the title's barrier to execute-indirect, widened to the
+//! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
+//! write before the fetch one global barrier after it
+//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
+//! by atomics only (in the source below), between clamps unordered. The
+//! executions that read the scratch record no barrier of their own.
 //!
 //! When a count buffer is given, threads at or past `min(max, count)` return
 //! immediately without charging the list's budget or reading uninitialized
@@ -34,7 +34,7 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -364,7 +364,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             None,
             s!("main"),
             s!("cs_5_1"),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
             0,
             &mut code,
             Some(&mut errors),
@@ -443,8 +443,12 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four parts hold the final gather at every
+/// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
+/// 2960x1664 and 259,200 at 3840x2160, and a record over what the parts
+/// hold runs its first 65,535 groups alone (the clamp), so the tiles after
+/// them keep what they showed before.
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -465,7 +469,6 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    crate::barriers::clamp_before(list, src.0);
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
@@ -616,11 +619,11 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
 /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
-/// and charges no budget: no barrier after it. A targeted buffer barrier
-/// (`crate::barriers::clamp_before`) orders its compute read of `src`.
-/// Replaces the list's compute root signature and pipeline (callers bind
-/// theirs after). False, with nothing recorded, if the record or the clamp
-/// is not there.
+/// and charges no budget: no barrier after it. The title's barrier that
+/// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
+/// orders it. Replaces the list's compute root signature and pipeline
+/// (callers bind theirs after). False, with nothing recorded, if the
+/// record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
@@ -634,7 +637,6 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
-    crate::barriers::clamp_before(list, src);
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
@@ -665,8 +667,9 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
-/// the scratch stays common, `crate::barriers::clamp_before` ordered the
-/// record it reads, and one global barrier orders its write before the fetch.
+/// the scratch stays common, nothing orders the clamp's write after earlier
+/// work (the title's barrier, widened, orders the record it reads), and one
+/// global barrier orders it before the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -787,7 +790,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod clamp_shader_tests {
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -816,7 +819,7 @@ mod clamp_shader_tests {
                 None,
                 s!("main"),
                 s!("cs_5_1"),
-                D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                0,
                 0,
                 &mut code,
                 Some(&mut errors),
@@ -1086,6 +1089,127 @@ mod clamp_shader_tests {
             assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
             assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The groups in x of the records the clamp writes in parts for a
+    /// dispatch of `given` groups (one in y and z), as `SOURCE` makes
+    /// them: the request whole while the parts hold it, its first
+    /// [`PART`] groups over that.
+    fn parts(given: u32) -> [u32; SPLIT as usize] {
+        let x = if given <= SPLIT * PART { given } else { given.min(PART) };
+        std::array::from_fn(|part| x.saturating_sub(part as u32 * PART).min(PART))
+    }
+
+    #[test]
+    fn shader_splits_as_the_host_executes() {
+        // The shader has the count of parts and the size of one as its own
+        // text; the host executes `SPLIT` records of at most `PART` groups.
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
+        assert!(SOURCE.contains(&format!("given.x <= SPLIT * {PART}u")));
+        assert!(SOURCE.contains(&format!("min(groups.x - before, {PART}u)")));
+    }
+
+    #[test]
+    fn parts_hold_the_final_gather_at_every_render_size() {
+        // 8 groups for each 16x16 tile: 115,200, 153,920 and 259,200, and
+        // at the ultrawide outputs the title renders whole, 154,800 and
+        // 230,400.
+        for (width, height) in [(2560, 1440), (2960, 1664), (3840, 2160), (3440, 1440), (5120, 1440)] {
+            let groups = (width / 16) * (height / 16) * 8;
+            assert!(groups <= SPLIT * PART, "{width}x{height}: {groups} groups");
+        }
+    }
+
+    #[test]
+    fn every_group_runs_once_while_the_parts_hold_the_dispatch() {
+        // Around what two parts held (131,070), the final gather at
+        // 2960x1664 and 3840x2160, and the most the parts hold.
+        for given in [0, 1, PART, PART + 1, 131_070, 131_071, 153_920, 259_200, SPLIT * PART] {
+            let parts = parts(given);
+            assert_eq!(parts.iter().sum::<u32>(), given);
+            assert!(parts.iter().all(|&x| x <= PART));
+            // Each part starts where the one before it ends: none follows
+            // a part that is not full.
+            assert!(parts.windows(2).all(|pair| pair[1] == 0 || pair[0] == PART), "{given}: {parts:?}");
+        }
+        // Over what the parts hold, the first runs alone.
+        let parts = parts(SPLIT * PART + 1);
+        assert_eq!((parts[0], parts[1..].iter().sum::<u32>()), (PART, 0));
+    }
+
+    /// The records [`bound_split`] has the card write for a dispatch of
+    /// `given` groups in x (one in y and z): recorded into a host list as
+    /// a title's dispatch is, run, and copied back.
+    fn records_on_the_card(host: &crate::host::Host, given: u32) -> [[u32; 3]; SPLIT as usize] {
+        const BYTES: u64 = SPLIT as u64 * PART_BYTES;
+        let (src, data) = host.upload_buffer(crate::hostmem::Pool::Upload, PART_BYTES).expect("upload buffer");
+        // SAFETY: the upload buffer is mapped and holds one record.
+        unsafe { data.cast::<[u32; 3]>().write_unaligned([given, 1, 1]) };
+        let clamp = host.new_list().unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0)).expect("the clamp was recorded");
+        clamp.close();
+        host.execute(&[&clamp]);
+        let mut back: Option<ID3D12Resource> = None;
+        // SAFETY: a readback buffer of the records' size on the live device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: BYTES,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .unwrap();
+        }
+        let back = back.unwrap();
+        // A list of its own: the clamp's has run, and the scratch buffer
+        // is in the common state again.
+        let copy = host.new_list().unwrap();
+        // SAFETY: an open list; both buffers live and hold `BYTES` there.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, BYTES) };
+        copy.close();
+        host.execute(&[&copy]);
+        let mut records = [[0u32; 3]; SPLIT as usize];
+        // SAFETY: the copy has run; the mapping holds `BYTES` bytes, as
+        // `records` does.
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), records.as_mut_ptr().cast::<u8>(), BYTES as usize);
+            back.Unmap(0, None);
+        }
+        clamp.release();
+        copy.release();
+        records
+    }
+
+    #[test]
+    #[ignore = "requires D3D12: the card runs the clamp"]
+    fn the_card_writes_every_group_into_one_part() {
+        let host = crate::host::host().expect("a D3D12 host");
+        // Around what two parts held, the final gather at 2960x1664 and
+        // 3840x2160, the most the parts hold, and one group over it.
+        for given in [131_070, 131_071, 153_920, 259_200, SPLIT * PART, SPLIT * PART + 1] {
+            let records = records_on_the_card(host, given);
+            assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
+            assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");
         }
     }
 }

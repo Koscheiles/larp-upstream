@@ -129,48 +129,6 @@ impl<H: Clone> Slabs<H> {
         };
         Some((n.heap.clone(), at, placed))
     }
-
-    /// Installs a freshly made `heap` and places `bytes` at offset 0, returning any displaced
-    /// current heap so the caller can drop it outside the mutex.
-    fn install(&mut self, heap: H, bytes: u64) -> Option<((H, u64, Placed), Option<Now<H>>)> {
-        let counts = self.counts;
-        let (at, end) = fit(0, bytes)?;
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        counts.live.fetch_add(bytes, Relaxed);
-        let placed = Placed {
-            book: book.clone(),
-            bytes,
-        };
-        let old = self.now.replace(Now {
-            heap: heap.clone(),
-            next: end,
-            book,
-        });
-        Some(((heap, at, placed), old))
-    }
-
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    #[cfg(test)]
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
-        if let Some(hit) = self.try_fit(bytes) {
-            return Some(hit);
-        }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
-        let counts = self.counts;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
-        }
-        let heap = make()?;
-        self.install(heap, bytes).map(|(hit, _)| hit)
-    }
 }
 
 /// Places a copy of `size` bytes in `slabs`, releasing the mutex across `make` (`device.CreateHeap`)
@@ -198,26 +156,26 @@ fn place_in<H: Clone>(
     if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
         return None;
     }
-    let mut heap = Some(make()?);
-    let (result, replaced) = {
-        let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
-        // Another thread may have installed a fresh heap while we were in `CreateHeap`:
-        // reuse it if it fits our copy and drop our extra heap outside the lock.
-        if let Some(hit) = s.try_fit(bytes) {
-            (Some(hit), None)
-        } else if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            (None, None)
-        } else if let Some(h) = heap.take() {
-            match s.install(h, bytes) {
-                Some((hit, old)) => (Some(hit), old),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        }
-    };
+    // Declare the candidate before the guard so an unused heap is released
+    // after unlocking, including on an early return.
+    let heap = make();
+    let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = s.try_fit(bytes) {
+        return Some(hit);
+    }
+    if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        return None;
+    }
+    let heap = heap?;
+    counts.kept.fetch_add(HEAP, Relaxed);
+    let replaced = s.now.replace(Now {
+        heap,
+        next: 0,
+        book: Arc::new(Book { counts }),
+    });
+    let result = s.try_fit(bytes);
+    drop(s);
     drop(replaced);
-    drop(heap);
     result
 }
 
@@ -296,23 +254,23 @@ mod tests {
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        });
+        let a = place_in(&slabs, 1, || Some(1)).unwrap();
+        let b = place_in(&slabs, ALIGN + 1, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(place_in(&slabs, LARGEST + 1, || unreachable!()).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
+        slabs.lock().unwrap().now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
     }
 
@@ -323,16 +281,16 @@ mod tests {
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        };
+        });
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match place_in(&slabs, ALIGN, || Some(n)) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -408,6 +366,21 @@ mod tests {
         slabs.lock().unwrap().now = None;
         assert_eq!(c.live.load(Relaxed), 0);
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn failed_creation_can_still_use_a_concurrent_placement() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let second = place_in(&slabs, ALIGN, || {
+            let first = place_in(&slabs, ALIGN, || Some(7)).expect("other heap");
+            assert_eq!((first.0, first.1), (7, 0));
+            None
+        })
+        .expect("reuse the installed heap");
+        assert_eq!((second.0, second.1), (7, ALIGN));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.live.load(Relaxed), ALIGN);
     }
 
     #[test]
