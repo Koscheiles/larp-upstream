@@ -4514,6 +4514,8 @@ mod tests {
             quad: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            unpromoted: OnceLock::new(),
+            unpromoted_quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4547,6 +4549,8 @@ mod tests {
             quad: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            unpromoted: OnceLock::new(),
+            unpromoted_quad: OnceLock::new(),
         })
     }
 
